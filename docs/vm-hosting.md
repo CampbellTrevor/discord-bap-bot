@@ -4,6 +4,8 @@
 
 As of December 4, 2026, the worker runs on an AWS Lightsail Ubuntu 24.04 instance in `us-east-1`: 2 GB RAM, two shared vCPUs, 60 GB disk, and IPv4 at $12/month. Render continues to serve the portal. Anonymous requests failed over IPv4, IPv6, and Cloudflare WARP; WARP is stopped and disabled. A dedicated signed-in YouTube session passed full-file download, decoding, Spotify matching, and ten-track radio probes. Spotify refresh/search and app-token track requests also passed. These checks do not establish listener audio quality in Discord.
 
+Later that day, YouTube player API requests began returning HTTP 403 or timing out over IPv4. The same API request succeeded over the host's IPv6 connection, and authenticated extraction passed over IPv6 with the existing session. The original Docker bridge had no IPv6 connectivity. The IPv6 overlay below gives the worker a dual-stack bridge and selects IPv6 for YouTube requests. It does not change the host's default route, enable WARP, or expose an inbound port.
+
 Lightsail launch scripts are shell scripts, not raw cloud-config YAML. Do not pass `deploy/worker-cloud-init.yaml` directly as Lightsail user data. Configure Docker, Compose, private storage, and swap with equivalent shell commands, then use the deployment checks below.
 
 The restored backup preserves server volumes and radio settings but contains no queued tracks. Expired website sessions were not restored, so users must authorize again. The worker does not automatically join voice after startup.
@@ -12,13 +14,15 @@ The restored backup preserves server volumes and radio settings but contains no 
 
 Export only YouTube cookies from a dedicated account into Netscape format, transfer them over SSH, and keep the master at `/etc/bap-bot/youtube-cookies.txt` as root mode `0600`. Never commit cookies or include them in an image, user data, or logs. Keep the dedicated browser session closed after export. Sessions can expire and require renewal; review the upstream [YouTube cookie guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies), including account restrictions.
 
-Publish a separate copy at `/var/lib/bap-bot/youtube-auth/youtube-cookies.txt`: directory owner/group `root:1000`, mode `0750`; file owner/group `1000:1000`, mode `0400`. Install `deploy/yt-dlp-cookie-wrapper.py` with executable mode `0755`. Start or recreate this worker with both Compose files:
+Publish a separate copy at `/var/lib/bap-bot/youtube-auth/youtube-cookies.txt`: directory owner/group `root:1000`, mode `0750`; file owner/group `1000:1000`, mode `0400`. Install `deploy/yt-dlp-cookie-wrapper.py` with executable mode `0755`. The current AWS deployment uses all three Compose files:
 
 ```sh
-sudo docker compose -f deploy/worker.compose.yaml -f deploy/worker.cookies.compose.yaml up -d --no-build
+sudo docker compose -f deploy/worker.compose.yaml -f deploy/worker.cookies.compose.yaml -f deploy/worker.ipv6.compose.yaml up -d --no-build
 ```
 
 The overlay mounts the wrapper and cookie directory read-only. Each extractor gets its own anonymous in-memory cookie copy; cancellation releases it even on SIGKILL. Cookie updates are never written back by concurrent extractors. SSH, Discord, Spotify, and portal connections retain their normal routes. To renew cookies, replace the validated master and atomically replace the published file within the mounted directory, preserving ownership/mode. Subsequent extractor calls read the new session without a worker restart.
+
+`worker.ipv6.compose.yaml` creates `bap-bot_dualstack`, with Docker-managed IPv4 and private IPv6 subnets and outbound masquerading. The host must already have working IPv6. `YOUTUBE_IP_FAMILY=6` selects IPv6 only inside the cookie wrapper; `4` selects IPv4, and an unset/empty value leaves address selection automatic. Invalid values are rejected. Hosts without IPv6 should omit this optional overlay and validate their available route before activation. A working IPv6 route does not guarantee continuing YouTube access; repeat full-file download checks after an access failure. Include the overlay in future Compose operations so recreation does not silently return to the IPv4-only bridge.
 
 Run the isolated Linux tests inside the candidate image's yt-dlp Python environment:
 

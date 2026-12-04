@@ -21,6 +21,18 @@ MAX_COOKIE_BYTES = 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 64 * 1024
 
 
+def ip_family_arguments(value):
+    # Empty/unset preserves yt-dlp's default. Never turn environment text into
+    # arbitrary extractor arguments, or echo an invalid value in diagnostics.
+    if value in (None, ""):
+        return []
+    if value == "4":
+        return ["--force-ipv4"]
+    if value == "6":
+        return ["--force-ipv6"]
+    raise ValueError("Invalid IP family")
+
+
 def validate_cookie_bytes(payload):
     if not payload or len(payload) > MAX_COOKIE_BYTES:
         raise ValueError("Invalid cookie file")
@@ -127,6 +139,7 @@ def run(arguments):
                 pass
 
     try:
+        family_arguments = ip_family_arguments(os.environ.get("YOUTUBE_IP_FAMILY"))
         for signum in (signal.SIGTERM, signal.SIGINT):
             old_handlers[signum] = signal.signal(signum, terminate)
         cookie_fd = private_cookie_fd(COOKIE_SOURCE)
@@ -136,7 +149,7 @@ def run(arguments):
         # bot-created process group so cancellation also reaches its JS runtime.
         child = subprocess.Popen(
             [EXTRACTOR, "--ignore-config", "--cookies", f"/proc/self/fd/{cookie_fd}",
-             "--proxy", "", *arguments],
+             "--proxy", "", *family_arguments, *arguments],
             stdin=subprocess.DEVNULL, stdout=None, stderr=subprocess.PIPE,
             pass_fds=(cookie_fd,), start_new_session=False,
         )
