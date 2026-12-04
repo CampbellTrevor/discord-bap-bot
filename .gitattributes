@@ -1,0 +1,3 @@
+deploy/*.py text eol=lf
+deploy/*.yaml text eol=lf
+test/*.py text eol=lf

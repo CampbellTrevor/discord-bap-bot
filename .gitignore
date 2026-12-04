@@ -4,6 +4,8 @@ node_modules/
 !.env.example
 data/
 coverage/
+__pycache__/
+*.py[cod]
 *.log
 artifacts/
 design-mockups/choice.json

@@ -1,8 +1,36 @@
 # Audio worker hosting
 
+## Current AWS deployment
+
+As of December 4, 2026, the worker runs on an AWS Lightsail Ubuntu 24.04 instance in `us-east-1`: 2 GB RAM, two shared vCPUs, 60 GB disk, and IPv4 at $12/month. Render continues to serve the portal. Anonymous requests failed over IPv4, IPv6, and Cloudflare WARP; WARP is stopped and disabled. A dedicated signed-in YouTube session passed full-file download, decoding, Spotify matching, and ten-track radio probes. Spotify refresh/search and app-token track requests also passed. These checks do not establish listener audio quality in Discord.
+
+Lightsail launch scripts are shell scripts, not raw cloud-config YAML. Do not pass `deploy/worker-cloud-init.yaml` directly as Lightsail user data. Configure Docker, Compose, private storage, and swap with equivalent shell commands, then use the deployment checks below.
+
+The restored backup preserves server volumes and radio settings but contains no queued tracks. Expired website sessions were not restored, so users must authorize again. The worker does not automatically join voice after startup.
+
+### Signed-in YouTube extraction
+
+Export only YouTube cookies from a dedicated account into Netscape format, transfer them over SSH, and keep the master at `/etc/bap-bot/youtube-cookies.txt` as root mode `0600`. Never commit cookies or include them in an image, user data, or logs. Keep the dedicated browser session closed after export. Sessions can expire and require renewal; review the upstream [YouTube cookie guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies), including account restrictions.
+
+Publish a separate copy at `/var/lib/bap-bot/youtube-auth/youtube-cookies.txt`: directory owner/group `root:1000`, mode `0750`; file owner/group `1000:1000`, mode `0400`. Install `deploy/yt-dlp-cookie-wrapper.py` with executable mode `0755`. Start or recreate this worker with both Compose files:
+
+```sh
+sudo docker compose -f deploy/worker.compose.yaml -f deploy/worker.cookies.compose.yaml up -d --no-build
+```
+
+The overlay mounts the wrapper and cookie directory read-only. Each extractor gets its own anonymous in-memory cookie copy; cancellation releases it even on SIGKILL. Cookie updates are never written back by concurrent extractors. SSH, Discord, Spotify, and portal connections retain their normal routes. To renew cookies, replace the validated master and atomically replace the published file within the mounted directory, preserving ownership/mode. Subsequent extractor calls read the new session without a worker restart.
+
+Run the isolated Linux tests inside the candidate image's yt-dlp Python environment:
+
+```sh
+/opt/yt-dlp/bin/python test/yt_dlp_cookie_wrapper_test.py deploy/yt-dlp-cookie-wrapper.py
+```
+
+The tests use synthetic cookies and no network. Their temporary fixture executable requires an executable temporary filesystem; the production worker's `/tmp` remains non-executable. Before activation, also repeat the authenticated full-download probe using the exact published wrapper, image, and read-only mount.
+
 ## Initial hosting shortlist
 
-The original sub-$5 shortlist was checked September 9, 2026 after Render returned `YOUTUBE_REQUEST_BLOCKED`. The deployed worker now runs on RamNode Premium; see its configuration below. Spotify supplies metadata and still depends on YouTube audio, so changing Spotify credentials does not resolve a YouTube host restriction.
+The original sub-$5 shortlist was checked September 9, 2026 after Render returned `YOUTUBE_REQUEST_BLOCKED`. The first VM deployment used RamNode Premium; the historical details below are retained for reference. Spotify supplies metadata and still depends on YouTube audio, so changing Spotify credentials does not resolve a YouTube host restriction.
 
 | Candidate | Monthly price before tax/extras | Memory | Why consider it |
 | --- | --- | --- | --- |
@@ -69,6 +97,6 @@ Deploy workers with session-storage support before updating the portal. A portal
 
 Open the portal's **PLAYBACK HOST** panel as a server manager or DJ to inspect the audio VM. The panel is served through the authenticated worker connection; it requires no additional inbound VM port. Keep `.host-metrics.json` with data backups to retain the last 24 hours of performance history across worker recreation. It contains aggregate counters and fixed error codes, with no song titles or user IDs.
 
-The current LAX host is **2 GB Premium: two shared vCPUs and an 80 GB disk**, upgraded with the owner's approval at a quoted **$14/month including the existing IPv4 address**. The worker's Compose limit remains 768 MiB RAM and 1,536 MiB including swap. Observe actual listening, searches, and preloading through the playback-host panel. Host CPU steal measures time denied by the hypervisor; container throttling measures quota pressure. The panel separates source/packet preparation, background preload failures, and natural-end-to-player-ready transitions. These timings do not measure audible gaps at listeners.
+The former LAX host was **2 GB Premium: two shared vCPUs and an 80 GB disk**, upgraded at a quoted **$14/month including IPv4**. The AWS worker retains the Compose limit of 768 MiB RAM and 1,536 MiB including swap. Observe actual listening, searches, and preloading through the playback-host panel. Host CPU steal measures time denied by the hypervisor; container throttling measures quota pressure. The panel separates source/packet preparation, background preload failures, and natural-end-to-player-ready transitions. These timings do not measure audible gaps at listeners.
 
 Set `MAX_QUEUE_SIZE=2000`, `MAX_PLAYLIST_TRACKS=2000`, and `MAX_TRACK_DURATION_SEC=3600` in the private worker environment. The current track counts toward queue capacity. Playlist imports inspect up to 2,000 entries and add eligible songs until the available queue slots are filled; replace an existing `MAX_PLAYLIST_TRACKS=50` override when upgrading. A worker restart preserves songs and sign-ins but requires `/join` to resume voice.

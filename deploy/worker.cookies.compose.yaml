@@ -1,0 +1,22 @@
+# Optional signed-in YouTube extraction. Use alongside worker.compose.yaml.
+# Publish a YouTube-only Netscape jar at the host path below: directory
+# root:1000 mode 0750, file 1000:1000 mode 0400. Keep the root master separate.
+# The wrapper must be executable (0755); each invocation uses anonymous memory
+# for its writable jar, reclaimed even when the bot cancels with SIGKILL.
+services:
+  worker:
+    environment:
+      YT_DLP_PATH: /usr/local/bin/yt-dlp-cookie
+    volumes:
+      - type: bind
+        source: ./yt-dlp-cookie-wrapper.py
+        target: /usr/local/bin/yt-dlp-cookie
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /var/lib/bap-bot/youtube-auth
+        target: /run/bap-youtube-auth
+        read_only: true
+        bind:
+          create_host_path: false
