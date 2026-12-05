@@ -28,6 +28,10 @@ export function loadConfig(env = process.env, { demo = false } = {}) {
     return value;
   };
   const port = integer('PORT', 3000, 1, 65535);
+  const idleDisconnectMs = integer('IDLE_DISCONNECT_MS', 0, 0, 3600000);
+  if (idleDisconnectMs > 0 && idleDisconnectMs < 10000) {
+    throw new Error('IDLE_DISCONNECT_MS must be 0 (disabled) or an integer between 10000 and 3600000.');
+  }
   const workerOrigin = workerUrl ? new URL(workerUrl.replace(/^ws/, 'http')).origin : '';
   const publicUrl = (env.PUBLIC_URL || env.RENDER_EXTERNAL_URL || workerOrigin || `http://localhost:${port}`).replace(/\/$/, '');
   const parsed = new URL(publicUrl);
@@ -62,6 +66,6 @@ export function loadConfig(env = process.env, { demo = false } = {}) {
     maxQueueSize: integer('MAX_QUEUE_SIZE', 2000, 1, 2000),
     maxTrackDurationSec: integer('MAX_TRACK_DURATION_SEC', 3600, 30, 14400),
     maxPlaylistTracks: integer('MAX_PLAYLIST_TRACKS', 2000, 1, 2000),
-    idleDisconnectMs: integer('IDLE_DISCONNECT_MS', 300000, 10000, 3600000),
+    idleDisconnectMs,
   };
 }

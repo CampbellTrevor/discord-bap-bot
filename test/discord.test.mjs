@@ -271,6 +271,37 @@ async function fixture(t, { fetchMember, metrics, activity, config = {} } = {}) 
   return { bot, calls, member, guild, music, media, queue, client, registered };
 }
 
+test('the last human leaving does not disconnect the bot, while removal of the bot still detaches', async t => {
+  const { client, guild, member, music, queue } = await fixture(t);
+  client.user.id = 'bot';
+  const channel = guild.channels.cache.get('voice');
+  channel.members = new Map([['bot', { user: { id: 'bot', bot: true } }]]);
+  member.voice.channelId = null;
+  const transport = {};
+  const state = { channelId: 'voice', transport };
+  const detached = [];
+  let stateReads = 0;
+  music.state = () => { stateReads++; return state; };
+  music.detach = (...args) => detached.push(args);
+  music.attach = () => assert.fail('A human departure must not move the bot');
+
+  client.emit(Events.VoiceStateUpdate,
+    { id: 'listener', guild, channelId: 'voice', channel },
+    { id: 'listener', guild, channelId: null, channel: null, member });
+  assert.equal(stateReads, 0);
+  assert.equal(detached.length, 0);
+  assert.equal(queue.channelId, 'voice');
+
+  client.emit(Events.VoiceStateUpdate,
+    { id: 'bot', guild, channelId: 'voice', channel },
+    { id: 'bot', guild, channelId: null, channel: null });
+  assert.equal(detached.length, 1);
+  assert.equal(detached[0][0], 'guild');
+  assert.equal(detached[0][1], true);
+  assert.equal(detached[0][2].message, 'Bot removed from voice');
+  assert.equal(detached[0][3], transport);
+});
+
 test('volume uses current membership and playback permission, validating before mutation', async t => {
   const { bot, member, guild, music, queue } = await fixture(t);
   const changes = [];

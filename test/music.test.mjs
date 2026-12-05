@@ -43,7 +43,7 @@ function fakeTransport() {
 
 async function fixture(t, media = { open: async () => openedAudio() }, options = {}) {
   const dataDir = await mkdtemp(path.join(tmpdir(), 'discord-music-test-'));
-  const manager = new MusicManager({ media, dataDir, logger: quiet, idleDisconnectMs: 0, preloadCount: 0, ...options });
+  const manager = new MusicManager({ media, dataDir, logger: quiet, preloadCount: 0, ...options });
   t.after(async () => {
     await manager.shutdown();
     // Delete only the exact temporary directory allocated by this fixture.
@@ -382,6 +382,41 @@ test('concurrent enqueue calls cannot exceed the queue limit', async t => {
   const snapshot = manager.snapshot('guild');
   snapshot.tracks[0].title = 'Mutation attempt';
   assert.equal(manager.snapshot('guild').tracks[0].title, 'First');
+});
+
+test('an empty queue stays connected past the former idle timeout until explicitly told to leave', async t => {
+  const { manager } = await fixture(t);
+  const voice = fakeTransport();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    manager.attach('guild', voice, { id: 'voice', name: 'Lounge' });
+    t.mock.timers.tick(600_000);
+    assert.equal(manager.snapshot('guild').channelId, 'voice');
+    assert.equal(manager.snapshot('guild').nowPlaying, null);
+    assert.equal(voice.destroyed, 0);
+    await manager.control('guild', 'leave');
+    assert.equal(manager.snapshot('guild').channelId, null);
+    assert.equal(voice.destroyed, 1);
+  } finally { t.mock.timers.reset(); }
+});
+
+test('finishing the final song keeps the idle voice connection by default', async t => {
+  const { manager } = await fixture(t);
+  const voice = fakeTransport();
+  await manager.enqueue('guild', [track('Final song')], requester);
+  manager.attach('guild', voice, { id: 'voice', name: 'Lounge' });
+  await turn();
+  assert.equal(voice.plays.length, 1);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    voice.plays[0].end();
+    t.mock.timers.tick(600_000);
+    const snapshot = manager.snapshot('guild');
+    assert.equal(snapshot.channelId, 'voice');
+    assert.equal(snapshot.nowPlaying, null);
+    assert.equal(snapshot.tracks.length, 0);
+    assert.equal(voice.destroyed, 0);
+  } finally { t.mock.timers.reset(); }
 });
 
 test('an empty queue disconnects after the configured idle timeout', async t => {

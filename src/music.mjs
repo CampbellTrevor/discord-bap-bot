@@ -61,7 +61,7 @@ function newRadioState() {
 
 /** Shared queue state. Voice and media adapters are injected so transitions can be tested offline. */
 export class MusicManager extends EventEmitter {
-  constructor({ media, dataDir, maxQueueSize = 2000, idleDisconnectMs = 300_000, logger = console, randomIndex = randomInt, preloadCount = 2, preloadLeadSec = 120, preloadTtlMs = 300_000, validationDelayMs = 1000, validationRetryMs = [30_000, 120_000, 600_000], validationCooldownMs = 30_000, radioRetryMs = [30_000, 120_000] }) {
+  constructor({ media, dataDir, maxQueueSize = 2000, idleDisconnectMs = 0, logger = console, randomIndex = randomInt, preloadCount = 2, preloadLeadSec = 120, preloadTtlMs = 300_000, validationDelayMs = 1000, validationRetryMs = [30_000, 120_000, 600_000], validationCooldownMs = 30_000, radioRetryMs = [30_000, 120_000] }) {
     super();
     this.media = media;
     this.file = path.join(dataDir, 'queues.json');

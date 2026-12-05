@@ -88,6 +88,12 @@ Verify portal health reports `botReady: true`. Sign in, join voice, and test You
 
 For updates, build a reviewed commit, recreate the worker with Compose, and check logs/health. Keep one previous image for rollback and back up the small data directory. The portal reconnects automatically; a worker restart preserves the queue but requires `/join` to resume voice.
 
+### Staying in voice while idle
+
+New builds default to `IDLE_DISCONNECT_MS=0`, which keeps the bot connected when the queue is empty, playback is stopped, or there are no listeners. Explicit `/leave` and website Disconnect controls still work. Being removed from voice by Discord, a connection failure that cannot recover, and a worker shutdown are separate from idle departure.
+
+For existing deployments, apply `IDLE_DISCONNECT_MS=0` in the private worker environment together with the updated image at a planned restart. Older images reject zero during configuration validation; do not stage zero in their active environment file before updating the image. Changing the environment file alone does not update the running process. A positive value from 10,000 to 3,600,000 milliseconds remains available to opt into idle departure.
+
 For an existing VM upgrading to complete audio downloads, run the `sudo install -d` command above before the next planned worker recreation so Docker does not create a root-owned cache directory. Creating the directory alone does not interrupt playback. The new mount and code take effect when that planned recreation runs; leave the current worker running until then.
 
 ## Persistent website sign-in
