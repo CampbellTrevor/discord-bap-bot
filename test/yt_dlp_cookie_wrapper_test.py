@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -28,7 +29,13 @@ spec = importlib.util.spec_from_file_location("wrapper", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 module.COOKIE_SOURCE, module.EXTRACTOR = sys.argv[2:4]
-sys.exit(module.run(sys.argv[4:]))
+module.ROUTE_DIRECTORY = sys.argv[4]
+def probe(family, timeout):
+    with open(sys.argv[4] + ".probes", "a") as output:
+        output.write(family + "\\n")
+    return family == sys.argv[5]
+module.probe_route = probe
+sys.exit(module.run(sys.argv[6:]))
 '''
 
 EXTRACTOR = '''import json, os, signal, stat, subprocess, sys, time
@@ -62,6 +69,10 @@ elif mode == "failure":
     print("SYNTHETIC_PRIVATE_VALUE cookie SECRET_NAME https://example.invalid/private?token=SECRET_VALUE", file=sys.stderr)
     print("confirm you are not a bot", file=sys.stderr)
     sys.exit(1)
+elif mode == "partial403":
+    print("PARTIAL_AUDIO", end="")
+    print("HTTP Error 403 PRIVATE_TEST_VALUE https://example.invalid/?token=SECRET", file=sys.stderr)
+    sys.exit(1)
 else:
     print(json.dumps(info))
 '''
@@ -69,7 +80,7 @@ else:
 
 class IpFamilyTests(unittest.TestCase):
     def test_unset_empty_and_explicit_families(self):
-        for value, expected in ((None, []), ("", []), ("4", ["--force-ipv4"]), ("6", ["--force-ipv6"])):
+        for value, expected in ((None, []), ("", []), ("auto", []), ("4", ["--force-ipv4"]), ("6", ["--force-ipv6"])):
             with self.subTest(value=value):
                 self.assertEqual(wrapper.ip_family_arguments(value), expected)
 
@@ -86,6 +97,159 @@ class IpFamilyTests(unittest.TestCase):
                 self.assertEqual(stderr.getvalue(), "YouTube authentication wrapper unavailable\n")
                 cookies.assert_not_called()
                 spawn.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux private files and flock are required")
+class RouteSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="bap-route-offline-")
+        self.root = Path(self.directory.name)
+        self.route = str(self.root / "route")
+        self.clock = 1000.0
+        self.calls = []
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def select(self, healthy):
+        def probe(family, timeout):
+            self.calls.append((family, timeout))
+            return family in healthy
+        return wrapper.select_route(directory=self.route, probe=probe, now=lambda: self.clock)
+
+    def test_fallback_cached_then_expired_route_can_flip_back(self):
+        first = self.select({"6"})
+        self.assertEqual(first["family"], "6")
+        self.assertEqual([call[0] for call in self.calls], ["4", "6"])
+        self.assertTrue(all(0 < call[1] <= 3 for call in self.calls))
+        self.clock += 20
+        self.assertEqual(self.select({"4"}), first)
+        self.assertEqual(len(self.calls), 2)
+        self.clock += 41
+        self.assertEqual(self.select({"4"})["family"], "4")
+        self.assertEqual([call[0] for call in self.calls], ["4", "6", "6", "4"])
+        self.assertEqual(os.stat(self.route).st_mode & 0o777, 0o700)
+        for name in ("lock", "state.json"):
+            self.assertEqual(os.stat(Path(self.route) / name).st_mode & 0o777, 0o600)
+
+    def test_both_unavailable_preserve_family_and_cache_outage(self):
+        self.select({"6"})
+        self.clock += 61
+        state = self.select(set())
+        self.assertEqual(state["family"], "6")
+        self.assertFalse(state["healthy"])
+        wrapper.invalidate_route(state, directory=self.route, now=lambda: self.clock)
+        self.clock += 20
+        self.assertEqual(self.select({"4"}), state)
+        self.assertEqual([call[0] for call in self.calls], ["4", "6", "6", "4"])
+
+    def test_failed_extractor_invalidates_matching_generation_with_cooldown(self):
+        first = self.select({"4"})
+        self.clock += 1
+        wrapper.invalidate_route(first, directory=self.route, now=lambda: self.clock)
+        self.assertEqual(self.select({"6"})["family"], "4")
+        self.assertEqual(len(self.calls), 1)
+        self.clock += 10
+        replacement = self.select({"6"})
+        self.assertEqual(replacement["family"], "6")
+        wrapper.invalidate_route(first, directory=self.route, now=lambda: self.clock)
+        self.assertEqual(self.select({"4"}), replacement)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_single_flight_for_concurrent_extractors(self):
+        calls, results = [], []
+        barrier = threading.Barrier(4)
+        def probe(family, timeout):
+            calls.append(family)
+            time.sleep(0.12)
+            return True
+        def select():
+            barrier.wait(timeout=2)
+            results.append(wrapper.select_route(directory=self.route, probe=probe))
+        threads = [threading.Thread(target=select) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(calls, ["4"])
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(result == results[0] for result in results))
+
+    def test_shared_deadline_includes_lock_wait_and_cancel_skips_probe(self):
+        directory_fd = wrapper.open_route_directory(self.route)
+        lock_fd = wrapper.open_route_file(directory_fd, "lock", os.O_RDWR | os.O_CREAT)
+        wrapper.fcntl.flock(lock_fd, wrapper.fcntl.LOCK_EX)
+        def sleep(delay):
+            self.clock += delay
+        probe = mock.Mock(return_value=True)
+        try:
+            result = wrapper.select_route(directory=self.route, probe=probe, now=lambda: self.clock, sleep=sleep)
+            self.assertEqual(result, {"family": "4"})
+            self.assertLessEqual(self.clock, 1006.001)
+            probe.assert_not_called()
+        finally:
+            os.close(lock_fd)
+            os.close(directory_fd)
+        wrapper.select_route(directory=self.route, probe=probe, cancelled=lambda: True)
+        probe.assert_not_called()
+
+    def test_untrusted_directory_and_lock_never_probed(self):
+        Path(self.route).mkdir(mode=0o755)
+        probe = mock.Mock(return_value=True)
+        self.assertEqual(wrapper.select_route(directory=self.route, probe=probe), {"family": "4"})
+        Path(self.route).chmod(0o700)
+        target = self.root / "private-other-file"
+        target.write_text("PRIVATE_TEST_VALUE")
+        (Path(self.route) / "lock").symlink_to(target)
+        self.assertEqual(wrapper.select_route(directory=self.route, probe=probe), {"family": "4"})
+        probe.assert_not_called()
+        self.assertEqual(target.read_text(), "PRIVATE_TEST_VALUE")
+
+    def test_corrupt_or_unbounded_state_is_not_trusted(self):
+        self.select({"6"})
+        state_path = Path(self.route) / "state.json"
+        oversized_integer = json.dumps({"version": 1, "family": "6", "checkedAt": 10 ** 310,
+                                        "probeAfter": 1000, "healthy": True})
+        for payload in ("X" * 513, '{"family":"6","private":"PRIVATE_TEST_VALUE"}', "NaN", oversized_integer):
+            state_path.write_text(payload)
+            self.assertEqual(self.select({"4"})["family"], "4")
+            self.assertNotIn("PRIVATE_TEST_VALUE", state_path.read_text())
+
+    def test_probe_checks_status_only_and_never_reads_or_sends_cookies(self):
+        for status in (200, 400, 403, 429, 500):
+            connection = mock.Mock()
+            response = connection.getresponse.return_value
+            response.status = status
+            with self.subTest(status=status), mock.patch.object(wrapper.http.client, "HTTPSConnection", return_value=connection) as constructor:
+                self.assertEqual(wrapper.probe_route("4", 0.5), status == 200)
+            self.assertEqual(constructor.call_args.args, ("www.youtube.com",))
+            method, path, body, headers = connection.request.call_args.args
+            self.assertEqual(method, "POST")
+            self.assertEqual(path, "/youtubei/v1/player?prettyPrint=false")
+            self.assertEqual(body, wrapper.ROUTE_BODY)
+            self.assertEqual(set(headers), {"Content-Type", "Connection"})
+            response.read.assert_not_called()
+            connection.close.assert_called_once()
+
+    def test_probe_wall_clock_deadline_includes_dns(self):
+        class Connection:
+            def __init__(self, *args, **kwargs):
+                pass
+            def request(self, *args):
+                self._create_connection(("www.youtube.com", 443), 1)
+            def close(self):
+                pass
+        def delayed_dns(*args):
+            time.sleep(0.4)
+            return []
+        previous = signal.getsignal(signal.SIGALRM)
+        started = time.monotonic()
+        with mock.patch.object(wrapper.http.client, "HTTPSConnection", Connection), mock.patch.object(wrapper.socket, "getaddrinfo", delayed_dns):
+            self.assertFalse(wrapper.probe_route("6", 0.03))
+        self.assertLess(time.monotonic() - started, 0.25)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "memfd_create"), "Linux memfd is required")
@@ -112,14 +276,14 @@ class CookieWrapperTests(unittest.TestCase):
             process.communicate(timeout=5)
         self.directory.cleanup()
 
-    def start(self, mode="normal", name="ready.json", ip_family=None):
+    def start(self, mode="normal", name="ready.json", ip_family=None, healthy_family="4"):
         ready = self.root / name
         environment = os.environ.copy()
         environment.pop("YOUTUBE_IP_FAMILY", None)
         if ip_family is not None:
             environment["YOUTUBE_IP_FAMILY"] = ip_family
         process = subprocess.Popen(
-            [sys.executable, str(self.launcher), str(WRAPPER), str(self.source), str(self.extractor), mode, str(ready)],
+            [sys.executable, str(self.launcher), str(WRAPPER), str(self.source), str(self.extractor), str(self.root / "route"), healthy_family, mode, str(ready)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=environment,
         )
         self.processes.append(process)
@@ -207,6 +371,23 @@ class CookieWrapperTests(unittest.TestCase):
         self.assertEqual(process.returncode, 1)
         self.assertEqual(stdout, "")
         self.assertEqual(stderr, "confirm you are not a bot\n")
+
+    def test_auto_selects_working_family_and_does_not_retry_partial_audio(self):
+        process, _ = self.start(ip_family="auto", healthy_family="6")
+        stdout, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(json.loads(stdout)["familyFlags"], ["--force-ipv6"])
+        self.assertEqual((self.root / "route.probes").read_text(), "4\n6\n")
+        process, _ = self.start("partial403", ip_family="auto", healthy_family="4")
+        stdout, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 1)
+        self.assertEqual(stdout, "PARTIAL_AUDIO")
+        self.assertEqual(stderr, "HTTP 403\n")
+        self.assertEqual((self.root / "route.probes").read_text(), "4\n6\n")
+        state = json.loads((self.root / "route" / "state.json").read_text())
+        self.assertEqual(state["probeAfter"], state["checkedAt"] + wrapper.ROUTE_RECHECK_SECONDS)
+        self.assertEqual(self.source.read_bytes(), FAKE_COOKIE)
 
     def test_invalid_source_fails_closed_without_details(self):
         self.source.chmod(0o600)

@@ -1,10 +1,11 @@
 # Use with worker.compose.yaml and worker.cookies.compose.yaml on a host with
-# working outbound IPv6. Only yt-dlp is pinned to IPv6; other clients keep their
-# normal address selection. Docker retains bridge isolation and publishes no port.
+# working outbound IPv6. The wrapper checks and caches a responsive IPv4/IPv6
+# route for yt-dlp; other clients keep their normal address selection.
+# Docker retains bridge isolation and publishes no port.
 services:
   worker:
     environment:
-      YOUTUBE_IP_FAMILY: "6"
+      YOUTUBE_IP_FAMILY: "auto"
 
 networks:
   default:
