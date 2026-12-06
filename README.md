@@ -6,7 +6,7 @@ A Discord music bot and web song request portal. Run them together, or keep the 
 
 The current service uses a public-repository connection. Push changes to GitHub, then deploy the latest commit from Render's Dashboard or CLI. For automatic deployments, connect the repository through Render's GitHub integration or configure a service-specific deploy hook. See [Render deployment options](https://render.com/docs/deploys).
 
-**Playback hosting:** The portal runs on Render and the audio worker runs on AWS Lightsail. YouTube playback uses a dedicated signed-in session and a dual-stack Docker bridge. The wrapper checks and caches a responsive IPv4 or IPv6 route because either address can encounter access failures. Complete downloads, audio decoding, Spotify matching, and radio passed host probes. Listening in Discord remains the final delivery check. See [worker deployment and cookie renewal](docs/vm-hosting.md).
+**Playback hosting:** The portal runs on Render and the audio worker runs on AWS Lightsail. YouTube playback uses a dedicated signed-in session, yt-dlp 2026.12.06, and a local Cloudflare WARP proxy reached through the private Docker bridge. Complete downloads, audio decoding, Spotify matching, and radio passed host probes. Listening in Discord remains the final delivery check. See [worker deployment and cookie renewal](docs/vm-hosting.md).
 
 ## What works
 

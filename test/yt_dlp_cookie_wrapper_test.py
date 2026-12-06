@@ -43,7 +43,8 @@ from yt_dlp.cookies import YoutubeDLCookieJar
 path = sys.argv[sys.argv.index("--cookies") + 1]
 mode = sys.argv[-2]
 ready = sys.argv[-1]
-assert sys.argv[sys.argv.index("--proxy") + 1] == ""
+assert sys.argv.count("--proxy") == 1
+assert sys.argv[sys.argv.index("--proxy") + 1] == os.environ.get("YOUTUBE_PROXY_URL", "")
 assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
 jar = YoutubeDLCookieJar(path)
 jar.load(ignore_discard=True, ignore_expires=True)
@@ -55,6 +56,7 @@ jar.save(ignore_discard=True, ignore_expires=True)
 assert "MUTATED_SYNTHETIC_COPY" in open(path).read()
 info = {"inode": os.stat(path).st_ino, "pid": os.getpid(), "parent": os.getppid(),
         "group": os.getpgrp(), "parentGroup": os.getpgid(os.getppid()),
+        "proxyUrl": sys.argv[sys.argv.index("--proxy") + 1],
         "familyFlags": [arg for arg in sys.argv if arg in ("--force-ipv4", "--force-ipv6")]}
 if mode in ("hold", "stubborn"):
     if mode == "stubborn":
@@ -86,7 +88,7 @@ class IpFamilyTests(unittest.TestCase):
 
     def test_invalid_environment_fails_before_cookie_access_or_spawn(self):
         for value in ("ipv6", " 6", "6 ", "46", "0", "6\nPRIVATE_TEST_VALUE", "--proxy=PRIVATE_TEST_VALUE"):
-            with self.subTest(value=value), mock.patch.dict(os.environ, {"YOUTUBE_IP_FAMILY": value}), \
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"YOUTUBE_IP_FAMILY": value, "YOUTUBE_PROXY_URL": ""}), \
                     mock.patch.object(wrapper.os, "getpgrp", return_value=-1, create=True), \
                     mock.patch.object(wrapper, "private_cookie_fd") as cookies, \
                     mock.patch.object(wrapper.subprocess, "Popen") as spawn, \
@@ -96,6 +98,50 @@ class IpFamilyTests(unittest.TestCase):
                 self.assertEqual(stdout.getvalue(), "")
                 self.assertEqual(stderr.getvalue(), "YouTube authentication wrapper unavailable\n")
                 cookies.assert_not_called()
+                spawn.assert_not_called()
+
+
+class ProxyEndpointTests(unittest.TestCase):
+    def test_empty_and_credential_free_http_socks_endpoints(self):
+        self.assertEqual(wrapper.proxy_url(None), "")
+        self.assertEqual(wrapper.proxy_url(""), "")
+        for value in ("socks5://172.20.0.1:40001", "http://127.0.0.1:40001",
+                      "https://proxy.internal:443", "socks5://[::1]:1080",
+                      "http://host.docker.internal:8080"):
+            with self.subTest(value=value):
+                self.assertEqual(wrapper.proxy_url(value), value)
+
+    def test_invalid_proxy_fails_before_cookie_access_route_probes_or_spawn(self):
+        values = (
+            "http://user:PRIVATE_TEST_VALUE@172.20.0.1:40001",
+            "socks5://PRIVATE_TEST_VALUE@172.20.0.1:40001", "http://@172.20.0.1:40001",
+            " http://172.20.0.1:40001", "http://172.20.0.1:40001\nPRIVATE_TEST_VALUE",
+            "http://172.20.0.1:40001\n", "http://172.20.0.1:40001\t", "http://172.20.0.1:40001 ",
+            "http://172.20.0.1:40001/", "http://172.20.0.1:40001/path",
+            "http://172.20.0.1:40001?secret=PRIVATE_TEST_VALUE", "http://172.20.0.1:40001#PRIVATE_TEST_VALUE",
+            "http://172.20.0.1:40001?", "http://172.20.0.1:40001#",
+            "file:///PRIVATE_TEST_VALUE", "socks4://172.20.0.1:40001", "--proxy=PRIVATE_TEST_VALUE",
+            "http://172.20.0.1:40001 --force-ipv6", "http://172.20.0.1", "http://:40001",
+            "http://172.20.0.1:0", "http://172.20.0.1:65536", "http://172.20.0.1:+80",
+            "http://999.20.0.1:40001", "http://172.020.0.1:40001", "http://2130706433:40001",
+            "socks5://[invalid]:1080", "socks5://[fe80::1%25eth0]:1080",
+            "http://bad..host:40001", "http://-proxy:40001", "http://proxy-:40001",
+            "http://%31%32%37.0.0.1:40001", "http://proxy\\@other:40001",
+            "http://" + "x" * 64 + ":40001", "http://" + "x" * 513 + ":40001",
+        )
+        for value in values:
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"YOUTUBE_PROXY_URL": value, "YOUTUBE_IP_FAMILY": "auto"}), \
+                    mock.patch.object(wrapper.os, "getpgrp", return_value=-1, create=True), \
+                    mock.patch.object(wrapper, "private_cookie_fd") as cookies, \
+                    mock.patch.object(wrapper, "select_route") as route, \
+                    mock.patch.object(wrapper.subprocess, "Popen") as spawn, \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(wrapper.run([]), 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(stderr.getvalue(), "YouTube authentication wrapper unavailable\n")
+                cookies.assert_not_called()
+                route.assert_not_called()
                 spawn.assert_not_called()
 
 
@@ -276,12 +322,15 @@ class CookieWrapperTests(unittest.TestCase):
             process.communicate(timeout=5)
         self.directory.cleanup()
 
-    def start(self, mode="normal", name="ready.json", ip_family=None, healthy_family="4"):
+    def start(self, mode="normal", name="ready.json", ip_family=None, healthy_family="4", proxy_url=None):
         ready = self.root / name
         environment = os.environ.copy()
         environment.pop("YOUTUBE_IP_FAMILY", None)
+        environment.pop("YOUTUBE_PROXY_URL", None)
         if ip_family is not None:
             environment["YOUTUBE_IP_FAMILY"] = ip_family
+        if proxy_url is not None:
+            environment["YOUTUBE_PROXY_URL"] = proxy_url
         process = subprocess.Popen(
             [sys.executable, str(self.launcher), str(WRAPPER), str(self.source), str(self.extractor), str(self.root / "route"), healthy_family, mode, str(ready)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=environment,
@@ -329,6 +378,7 @@ class CookieWrapperTests(unittest.TestCase):
         info = json.loads(stdout)
         self.assertEqual(info["group"], info["parentGroup"])
         self.assertEqual(info["familyFlags"], [])
+        self.assertEqual(info["proxyUrl"], "")
         self.assertEqual(self.source.read_bytes(), FAKE_COOKIE)
         self.assert_fds_closed([process.pid, info["pid"]])
         self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["extractor.py", "launcher.py", "source.txt"])
@@ -342,6 +392,44 @@ class CookieWrapperTests(unittest.TestCase):
                 self.assertEqual(stderr, "")
                 self.assertEqual(json.loads(stdout)["familyFlags"], flags)
                 self.assertEqual(self.source.read_bytes(), FAKE_COOKIE)
+
+    def test_proxy_reaches_extractor_without_direct_route_probe_or_family_flags(self):
+        for proxy in ("http://172.20.0.1:40001", "https://proxy.internal:443", "socks5://172.20.0.1:40001"):
+            for family in ("auto", "4", "6"):
+                with self.subTest(proxy=proxy, family=family):
+                    process, _ = self.start(ip_family=family, proxy_url=proxy)
+                    stdout, stderr = process.communicate(timeout=10)
+                    self.assertEqual(process.returncode, 0)
+                    self.assertEqual(stderr, "")
+                    info = json.loads(stdout)
+                    self.assertEqual(info["proxyUrl"], proxy)
+                    self.assertEqual(info["familyFlags"], [])
+                    self.assertEqual(info["group"], info["parentGroup"])
+                    self.assertEqual(self.source.read_bytes(), FAKE_COOKIE)
+                    self.assertFalse((self.root / "route.probes").exists())
+                    self.assertFalse((self.root / "route").exists())
+                    self.assert_fds_closed([process.pid, info["pid"]])
+
+    def test_proxy_failure_does_not_replay_partial_stdout_or_probe_direct_routes(self):
+        process, _ = self.start("partial403", ip_family="auto", proxy_url="socks5://172.20.0.1:40001")
+        stdout, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 1)
+        self.assertEqual(stdout, "PARTIAL_AUDIO")
+        self.assertEqual(stderr, "HTTP 403\n")
+        self.assertFalse((self.root / "route.probes").exists())
+        self.assertFalse((self.root / "route").exists())
+        self.assertEqual(self.source.read_bytes(), FAKE_COOKIE)
+
+    def test_proxy_cancellation_still_kills_descendants_and_reclaims_private_jar(self):
+        process, path = self.start("stubborn", ip_family="auto", proxy_url="socks5://172.20.0.1:40001")
+        info = self.ready(process, path)
+        process.send_signal(signal.SIGTERM)
+        _, stderr = process.communicate(timeout=6)
+        self.assertEqual(stderr, "")
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        self.assert_fds_closed([process.pid, info["pid"], info["descendant"]])
+        self.assertEqual(self.source.read_bytes(), FAKE_COOKIE)
+        self.assertFalse((self.root / "route.probes").exists())
 
     def test_concurrent_copies_are_distinct_and_group_sigkill_reclaims_them(self):
         first, first_path = self.start("hold", "first.json")

@@ -1,0 +1,27 @@
+[Unit]
+Description=Forward bot YouTube connections to the local WARP proxy
+Requires=warp-svc.service bap-youtube-proxy.socket
+After=warp-svc.service bap-youtube-proxy.socket
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=64 127.0.0.1:40000
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryMax=32M
+TasksMax=16
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=172.20.0.0/16
+Restart=on-failure
+RestartSec=2

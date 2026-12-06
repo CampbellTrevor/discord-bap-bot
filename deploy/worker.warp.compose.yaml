@@ -1,0 +1,9 @@
+# Optional host WARP proxy relay, used with worker.compose.yaml and
+# worker.cookies.compose.yaml. The host relay must listen only on the private
+# Docker bridge gateway; it must not expose a proxy on a public interface.
+# The wrapper validates the endpoint and leaves address selection to the proxy.
+services:
+  worker:
+    environment:
+      YOUTUBE_PROXY_URL: "${YOUTUBE_PROXY_URL:-socks5://172.20.0.1:40001}"
+      YOUTUBE_IP_FAMILY: ""

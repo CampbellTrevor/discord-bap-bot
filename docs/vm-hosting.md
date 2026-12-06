@@ -2,9 +2,9 @@
 
 ## Current AWS deployment
 
-As of December 4, 2026, the worker runs on an AWS Lightsail Ubuntu 24.04 instance in `us-east-1`: 2 GB RAM, two shared vCPUs, 60 GB disk, and IPv4 at $12/month. Render continues to serve the portal. Anonymous requests failed over IPv4, IPv6, and Cloudflare WARP; WARP is stopped and disabled. A dedicated signed-in YouTube session passed full-file download, decoding, Spotify matching, and ten-track radio probes. Spotify refresh/search and app-token track requests also passed. These checks do not establish listener audio quality in Discord.
+As of December 6, 2026, the worker runs on an AWS Lightsail Ubuntu 24.04 instance in `us-east-1`: 2 GB RAM, two shared vCPUs, 60 GB disk, and IPv4 at $12/month. Render continues to serve the portal. YouTube extraction uses yt-dlp 2026.12.06, a dedicated signed-in session, and Cloudflare WARP in local proxy mode. This combination passed full-file download and decoding of the failed recording, Spotify metadata matching, and ten-track radio probes. These checks do not establish listener audio quality in Discord.
 
-Later that day, YouTube player API requests began returning HTTP 403 or timing out over IPv4. The same API request succeeded over the host's IPv6 connection, and authenticated extraction passed over IPv6 with the existing session. On December 6 UTC, the restriction reversed: IPv6 requests failed while IPv4 passed a complete authenticated download. The original Docker bridge had no IPv6 connectivity. The overlay below now gives the worker a dual-stack bridge and enables bounded, cached route checks before extraction. It does not change the host's default route, enable WARP, or expose an inbound port.
+Direct IPv4 and IPv6 initially worked at different times, so the worker has a dual-stack bridge and supports bounded, cached route checks. Both direct routes subsequently failed. The WARP overlay now selects the authenticated proxy path and disables those direct checks. Only yt-dlp uses the proxy; the host's default routes and Discord, Spotify, SSH, and portal traffic stay direct. No public inbound port is opened.
 
 Lightsail launch scripts are shell scripts, not raw cloud-config YAML. Do not pass `deploy/worker-cloud-init.yaml` directly as Lightsail user data. Configure Docker, Compose, private storage, and swap with equivalent shell commands, then use the deployment checks below.
 
@@ -14,17 +14,25 @@ The restored backup preserves server volumes and radio settings but contains no 
 
 Export only YouTube cookies from a dedicated account into Netscape format, transfer them over SSH, and keep the master at `/etc/bap-bot/youtube-cookies.txt` as root mode `0600`. Never commit cookies or include them in an image, user data, or logs. Keep the dedicated browser session closed after export. Sessions can expire and require renewal; review the upstream [YouTube cookie guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies), including account restrictions.
 
-Publish a separate copy at `/var/lib/bap-bot/youtube-auth/youtube-cookies.txt`: directory owner/group `root:1000`, mode `0750`; file owner/group `1000:1000`, mode `0400`. Install `deploy/yt-dlp-cookie-wrapper.py` with executable mode `0755`. The current AWS deployment uses all three Compose files:
+Publish a separate copy at `/var/lib/bap-bot/youtube-auth/youtube-cookies.txt`: directory owner/group `root:1000`, mode `0750`; file owner/group `1000:1000`, mode `0400`. Install `deploy/yt-dlp-cookie-wrapper.py` with executable mode `0755`. The current AWS deployment uses all four Compose files:
 
 ```sh
-sudo docker compose -f deploy/worker.compose.yaml -f deploy/worker.cookies.compose.yaml -f deploy/worker.ipv6.compose.yaml up -d --no-build
+sudo docker compose -f deploy/worker.compose.yaml -f deploy/worker.cookies.compose.yaml -f deploy/worker.ipv6.compose.yaml -f deploy/worker.warp.compose.yaml up -d --no-build
 ```
 
 The overlay mounts the wrapper and cookie directory read-only. Each extractor gets its own anonymous in-memory cookie copy; cancellation releases it even on SIGKILL. Cookie updates are never written back by concurrent extractors. SSH, Discord, Spotify, and portal connections retain their normal routes. To renew cookies, replace the validated master and atomically replace the published file within the mounted directory, preserving ownership/mode. Subsequent extractor calls read the new session without a worker restart.
 
 `worker.ipv6.compose.yaml` creates `bap-bot_dualstack`, with Docker-managed IPv4 and private IPv6 subnets and outbound masquerading. The host must already have working IPv6. `YOUTUBE_IP_FAMILY=auto` enables the wrapper's route checks; `4` or `6` pins one family, and an unset/empty value leaves address selection to yt-dlp. Invalid values are rejected. Hosts without IPv6 should omit this optional overlay and validate their available route before activation. Include the overlay in future Compose operations so recreation retains the configured network.
 
-Automatic checks use a small cookie-free request to the YouTube player API, with a three-second limit per family and six seconds shared across lock waiting and probes. Results are cached for 60 seconds in a private directory under `/tmp`; concurrent extractors share that result. A failed extractor can expire its matching route result after a short cooldown. If neither route responds successfully, the wrapper retains its previous choice and lets yt-dlp report the actual failure. It never retries or concatenates a partially downloaded audio stream. These transport checks cannot establish that a recording or login session is valid; repeat authenticated full-file checks after an access failure.
+When no proxy is configured, automatic checks use a small cookie-free request to the YouTube player API, with a three-second limit per family and six seconds shared across lock waiting and probes. Results are cached for 60 seconds in a private directory under `/tmp`; concurrent extractors share that result. A failed extractor can expire its matching route result after a short cooldown. If neither route responds successfully, the wrapper retains its previous choice and lets yt-dlp report the actual failure. It never retries or concatenates a partially downloaded audio stream. These transport checks cannot establish that a recording or login session is valid; repeat authenticated full-file checks after an access failure.
+
+### YouTube-only WARP proxy
+
+The WARP client must use **proxy** mode on `127.0.0.1:40000`, with its existing registration connected. Enable `warp-svc.service` at boot. Do not switch the host to full-tunnel mode. `deploy/bap-youtube-proxy.socket` and `.service` use systemd's socket proxy to forward connections from the bot bridge at `172.20.0.1:40001` to that loopback listener. The socket accepts the Docker subnet only, publishes no public listener, and limits concurrent connections to 64. Install both units in `/etc/systemd/system`, run `systemctl daemon-reload`, and enable `bap-youtube-proxy.socket`.
+
+These units and the Compose overlay are configured for the existing `bap-bot_dualstack` gateway `172.20.0.1` and subnet `172.20.0.0/16`. Before recreating the network or deploying elsewhere, inspect its IPAM settings and update both the socket address/subnet allowlist and `YOUTUBE_PROXY_URL` together. `FreeBind=yes` permits boot before Docker restores the bridge; it does not select a new gateway automatically.
+
+`YOUTUBE_PROXY_URL=socks5://172.20.0.1:40001` makes the wrapper skip direct route probes and family flags. URLs must be credential-free supported proxy endpoints with an explicit port. yt-dlp's `socks5` URL handling uses remote DNS. If WARP is unavailable, extraction fails through that proxy rather than silently using a blocked direct route. Check `warp-cli --accept-tos status`, the socket service, and a complete authenticated audio download after updates. WARP's saved connection was also verified across a daemon restart. No proxy route guarantees indefinite acceptance by YouTube.
 
 Run the isolated Linux tests inside the candidate image's yt-dlp Python environment:
 

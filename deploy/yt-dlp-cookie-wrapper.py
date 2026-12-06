@@ -7,6 +7,7 @@ Only fixed diagnostic categories may reach stderr; never provider output.
 """
 
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -52,6 +53,26 @@ def ip_family_arguments(value):
     if value == "6":
         return ["--force-ipv6"]
     raise ValueError("Invalid IP family")
+
+
+def proxy_url(value):
+    # This admin setting is one credential-free endpoint, never extra argv.
+    # Reject URL forms that could conceal credentials, paths, or parser tricks.
+    if value in (None, ""):
+        return ""
+    if not isinstance(value, str) or len(value) > 512:
+        raise ValueError("Invalid proxy endpoint")
+    match = re.fullmatch(r"(?:https?|socks5)://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})", value)
+    if not match or not 1 <= int(match[2]) <= 65535:
+        raise ValueError("Invalid proxy endpoint")
+    host = match[1]
+    if host.startswith("["):
+        ipaddress.IPv6Address(host[1:-1])
+    elif re.fullmatch(r"[0-9.]+", host):
+        ipaddress.IPv4Address(host)
+    elif len(host) > 253 or any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in host.split(".")):
+        raise ValueError("Invalid proxy endpoint")
+    return value
 
 
 def probe_route(family, timeout):
@@ -346,11 +367,14 @@ def run(arguments):
                 pass
 
     try:
+        configured_proxy = proxy_url(os.environ.get("YOUTUBE_PROXY_URL"))
         configured_family = os.environ.get("YOUTUBE_IP_FAMILY")
         family_arguments = ip_family_arguments(configured_family)
+        if configured_proxy:
+            family_arguments = []
         for signum in (signal.SIGTERM, signal.SIGINT):
             old_handlers[signum] = signal.signal(signum, terminate)
-        if configured_family == "auto":
+        if not configured_proxy and configured_family == "auto":
             route_selection = select_route(cancelled=lambda: bool(cancelled))
             family_arguments = ip_family_arguments(route_selection["family"])
         if cancelled:
@@ -362,7 +386,7 @@ def run(arguments):
         # bot-created process group so cancellation also reaches its JS runtime.
         child = subprocess.Popen(
             [EXTRACTOR, "--ignore-config", "--cookies", f"/proc/self/fd/{cookie_fd}",
-             "--proxy", "", *family_arguments, *arguments],
+             "--proxy", configured_proxy, *family_arguments, *arguments],
             stdin=subprocess.DEVNULL, stdout=None, stderr=subprocess.PIPE,
             pass_fds=(cookie_fd,), start_new_session=False,
         )
