@@ -1,6 +1,5 @@
 [Unit]
 Description=YouTube proxy access from the bot Docker bridge
-After=docker.service
 
 [Socket]
 ListenStream=172.20.0.1:40001
